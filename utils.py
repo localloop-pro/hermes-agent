@@ -309,6 +309,29 @@ def safe_json_loads(text: str, default: Any = None) -> Any:
         return default
 
 
+def safe_expanduser(path: Union[str, Path]) -> Path:
+    """Expand ``~`` in *path* without ever raising.
+
+    ``Path.expanduser()`` raises ``RuntimeError("Could not determine home
+    directory.")`` when the leading segment is an unresolvable ``~user``
+    form (e.g. ``~qikflo/x``) — the tilde survives expansion, so pathlib
+    raises instead of returning the path unchanged.  That RuntimeError is
+    *not* an ``OSError``, so the usual ``except (OSError, ValueError)``
+    guards do not catch it, and the exception escapes to abort the caller's
+    whole control flow.
+
+    This helper degrades gracefully instead: an unresolvable tilde path is
+    returned verbatim (as a relative ``Path``), and any other expansion
+    failure falls back to the original path.
+    """
+    try:
+        return Path(path).expanduser()
+    except (RuntimeError, OSError, ValueError):
+        # Unresolvable ``~user`` — keep the literal text so callers can
+        # still recognise it as a path-ish token without crashing.
+        return Path(str(path))
+
+
 # ─── Environment Variable Helpers ─────────────────────────────────────────────
 
 
