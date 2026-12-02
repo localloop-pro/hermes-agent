@@ -1268,6 +1268,118 @@ class TestRunJobSessionPersistence:
         # Ephemeral cron agent must still be closed even on agent-flagged failure.
         mock_agent.close.assert_called_once()
 
+    def test_run_job_delivers_report_when_budget_exhausted_with_summary(
+        self, tmp_path
+    ):
+        """Regression guard (issue: cron drops good output on budget exhaustion).
+
+        When the agent's tool-iteration budget is exhausted, Hermes asks the
+        model for a tool-less summary and returns it as ``final_response``.
+        That summary is a *real* answer, but ``agent/turn_finalizer.py``
+        computes ``completed = api_call_count < agent.max_iterations``, so the
+        result carries ``completed=False`` even though ``failed`` is False and
+        the text is a complete report.
+
+        ``run_job`` used to treat ``completed is False`` as a hard failure and
+        raise the summary text as a RuntimeError.  The job then reported
+        ``last_status=error`` and the summary was NEVER delivered -- the user
+        lost the report entirely (observed live: sibling tick #1725 lost an
+        1,818-character report this way).
+
+        A budget-exhausted run that produced a non-empty summary must be
+        delivered as SUCCESS.  Genuine failures (``failed=True``) must still
+        be reported as failures.
+        """
+        job = {
+            "id": "budget-exhausted-job",
+            "name": "budget exhausted",
+            "prompt": "do something long",
+        }
+        fake_db = MagicMock()
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value={
+                     "api_key": "***",
+                     "base_url": "https://example.invalid/v1",
+                     "provider": "openrouter",
+                     "api_mode": "chat_completions",
+                 },
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {
+                "final_response": "## Tick #1725 — action taken\n\nReal report body.",
+                "completed": False,
+                "failed": False,
+                "partial": False,
+                "interrupted": False,
+                "turn_exit_reason": "max_iterations_reached(90/90)",
+                "api_calls": 90,
+            }
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+
+        # The report must be DELIVERED, not raised as an error.
+        assert success is True
+        assert error is None
+        assert "Tick #1725" in final_response
+        assert "Real report body." in final_response
+        assert "(FAILED)" not in output
+
+    def test_run_job_still_fails_on_budget_exhausted_with_empty_response(
+        self, tmp_path
+    ):
+        """Counterpart to the budget-exhaustion regression guard: when the
+        budget is exhausted and the model produced NO summary, there is nothing
+        to deliver, so the job must still be reported as a failure rather than
+        silently succeeding with an empty payload.
+        """
+        job = {
+            "id": "budget-exhausted-empty-job",
+            "name": "budget exhausted empty",
+            "prompt": "do something long",
+        }
+        fake_db = MagicMock()
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("dotenv.load_dotenv"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value={
+                     "api_key": "***",
+                     "base_url": "https://example.invalid/v1",
+                     "provider": "openrouter",
+                     "api_mode": "chat_completions",
+                 },
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {
+                "final_response": "",
+                "completed": False,
+                "failed": False,
+                "partial": False,
+                "interrupted": False,
+                "turn_exit_reason": "max_iterations_reached(90/90)",
+                "api_calls": 90,
+            }
+            mock_agent_cls.return_value = mock_agent
+
+            success, output, final_response, error = run_job(job)
+
+        assert success is False
+        assert final_response == ""
+        assert error is not None
+        assert "(FAILED)" in output
+
     def test_run_job_completed_true_without_failed_flag_succeeds(self, tmp_path):
         """Regression guard: a normal success result (``completed=True``,
         ``failed`` absent) must not trip the failure-flag check.

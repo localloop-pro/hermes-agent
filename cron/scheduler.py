@@ -1857,7 +1857,33 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         # would otherwise be delivered as if it were the agent's reply and the
         # job's `last_status` set to "ok". Raise so the except handler below
         # builds the proper failure tuple. (issue #17855)
-        if result.get("failed") is True or result.get("completed") is False:
+        #
+        # Budget exhaustion is the one exception: when the tool-iteration
+        # budget runs out, Hermes asks the model for a tool-less summary and
+        # returns THAT summary as `final_response`.  It is a real, complete
+        # answer, but `agent/turn_finalizer.py` computes
+        # `completed = api_call_count < agent.max_iterations`, so the result
+        # carries `completed=False` even though `failed` is False and the text
+        # is a finished report.  Treating that as a failure raises the report
+        # text as an exception, which both mislabels the job as errored AND
+        # DROPS the report: the user never receives it.  (Observed live: a
+        # cron tick lost an 1,818-character report this way.)
+        #
+        # So: an explicit `failed=True` is always a failure.  A
+        # `completed=False` with no `failed` flag is only a failure when the
+        # agent did not actually produce a usable answer — i.e. there is no
+        # text to deliver.
+        _agent_failed = result.get("failed") is True
+        _agent_completed_false = result.get("completed") is False
+        _final_text = (result.get("final_response") or "").strip()
+        _budget_exhausted = str(
+            result.get("turn_exit_reason") or ""
+        ).startswith(("max_iterations_reached", "budget_exhausted"))
+
+        if _agent_failed or (
+            _agent_completed_false
+            and not (_budget_exhausted and _final_text)
+        ):
             _err_text = (
                 result.get("error")
                 or (result.get("final_response") or "").strip()
